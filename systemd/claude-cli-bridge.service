@@ -1,0 +1,13 @@
+[Unit]
+Description=Claude CLI to Anthropic API Bridge
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.hermes/bin/claude-cli-bridge.py --port 8799
+Restart=on-failure
+RestartSec=5
+Environment=PATH=%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
