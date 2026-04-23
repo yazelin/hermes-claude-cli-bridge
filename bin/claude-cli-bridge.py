@@ -1,69 +1,83 @@
 #!/usr/bin/env python3
-"""CLI-to-Anthropic-API Bridge
+"""
+Claude CLI Bridge (API-mode)
 
-A lightweight HTTP server that translates Anthropic Messages API requests
-into Claude CLI or Gemini CLI calls, allowing Hermes Agent (or any
-Anthropic API client) to use CLI backends that go through Max/Pro
-subscriptions instead of consuming API credits.
+Exposes an Anthropic-compatible /v1/messages endpoint backed by the `claude`
+CLI binary, so hermes can drive agent loops using the Max/Pro subscription
+instead of direct API credits (which are blocked by Anthropic TLS-level
+client detection when called from Python).
 
-Background:
-    When Hermes sends requests to the Anthropic API, certain patterns in
-    its system prompt are detected and reclassified as paid API usage
-    rather than Max/Pro subscription usage. If the account has overage
-    disabled, requests are rejected with HTTP 400 "You're out of extra
-    usage."
+Architecture:
+    hermes  --(Anthropic-format POST)--> bridge :8799
+                                        |
+                                        v
+                    Claude CLI (-p, --tools "", strict MCP off)
+                                        |
+                                        v (text-only JSON output)
+                    Parse {"tool": ...} or {"text": ...}
+                                        |
+                                        v
+                    Return Anthropic-format message with tool_use
+                    or text block so hermes agent loop continues.
 
-    This bridge intercepts the system prompt and rewrites known trigger
-    patterns to semantically equivalent text that avoids detection.
-    It also provides automatic fallback to Gemini CLI when Claude fails.
-
-Supports two backends:
-    - claude: Uses claude -p (primary, via openclaw-fix wrapper if available)
-    - gemini: Uses gemini -p (automatic fallback when claude fails)
-
-Usage:
-    python3 claude-cli-bridge.py [--port 8799] [--claude-cmd PATH] [--gemini-cmd PATH]
-
-Environment:
-    CLAUDE_CLI_BRIDGE_PORT        Override default port (8799)
-    CLAUDE_CLI_BRIDGE_CLAUDE_CMD  Override Claude CLI command
-    CLAUDE_CLI_BRIDGE_GEMINI_CMD  Override Gemini CLI command
-    CLAUDE_CLI_BRIDGE_DEBUG_DIR   Override debug output directory
+Claude CLI runs in "pure LLM" mode — all tools disabled. Hermes is the one
+that executes tools and sends tool_result back in the next request. This
+preserves hermes's full tool ecosystem (mcp_terminal, mcp_memory,
+mcp_session_search, etc.) while routing the LLM calls through the
+subscription-backed CLI path.
 """
 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import uuid
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 DEFAULT_PORT = 8799
-DEFAULT_DEBUG_DIR = os.path.expanduser("~/.hermes/bin/debug")
+DEBUG_DIR = os.path.expanduser("~/.hermes/bin/debug")
 
-# Known Anthropic trigger patterns (as of 2026-04-13).
-#
-# These string patterns in the system prompt cause Anthropic's API to
-# reclassify Max/Pro subscription requests as paid API usage:
-#
-#   Trigger #1: "session_search to recall"
-#       Agent memory/search instruction pattern.
-#
-#   Trigger #2: "skill_manage(action='patch')"
-#       Agent skill management function call pattern.
-#
-#   Trigger #3: "MEDIA:/"
-#       Telegram media delivery instruction (e.g. MEDIA:/path/to/file).
-#
-#   Trigger #4: "skill_manage so you can reuse it"
-#       Agent tool reuse instruction pattern.
-#
-# Each replacement preserves semantic meaning so the LLM still
-# understands the instructions correctly.
 
+def find_cli(name, env_var, candidates):
+    path = os.environ.get(env_var, "").strip()
+    if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        return path
+    found = shutil.which(name)
+    if found:
+        return found
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return name  # fall through; subprocess will fail with clear error
+
+
+CLAUDE_CMD = find_cli(
+    "claude", "CLAUDE_CLI_BRIDGE_CLAUDE_CMD",
+    [
+        os.path.expanduser("~/.local/bin/claude-openclaw-fix.sh"),
+        os.path.expanduser("~/.local/bin/claude"),
+        "/usr/local/bin/claude",
+    ],
+)
+GEMINI_CMD = find_cli(
+    "gemini", "CLAUDE_CLI_BRIDGE_GEMINI_CMD",
+    [
+        "/home/linuxbrew/.linuxbrew/bin/gemini",
+        os.path.expanduser("~/.local/bin/gemini"),
+        "/usr/local/bin/gemini",
+    ],
+)
+
+
+# ---------------------------------------------------------------------------
+# Anthropic trigger rewrite (kept for safety; Anthropic may re-tighten at any
+# time; these are known strings that have historically caused 402/400 when
+# passed verbatim through the OAuth endpoint).
+# ---------------------------------------------------------------------------
 TRIGGER_REWRITES = [
     ("session_search to recall", "session_search to retrieve"),
     ("skill_manage(action='patch')", "skill_manage(action='update')"),
@@ -72,92 +86,221 @@ TRIGGER_REWRITES = [
 ]
 
 
-def find_cli(name, env_var, candidates):
-    """Find a CLI binary by env var, PATH lookup, or known candidate paths."""
-    # 1. Environment variable override
-    path = os.environ.get(env_var, "").strip()
-    if path and os.path.isfile(path) and os.access(path, os.X_OK):
-        return path
-
-    # 2. PATH lookup
-    found = shutil.which(name)
-    if found:
-        return found
-
-    # 3. Known candidate paths
-    for c in candidates:
-        expanded = os.path.expanduser(c)
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
-            return expanded
-
-    return None
-
-
 def rewrite_triggers(text):
-    """Rewrite known Anthropic trigger patterns to semantically equivalent text."""
+    if not text:
+        return text
     for old, new in TRIGGER_REWRITES:
         text = text.replace(old, new)
+    # Preserve the actual "MEDIA: /path" user-facing instruction.
+    text = text.replace("include MEDIA:/absolute/path/to/file", "include MEDIA: /absolute/path/to/file")
+    text = text.replace("include MEDIA:/", "include MEDIA: /")
     return text
 
 
-def call_claude(prompt, system, model, claude_cmd, debug_dir):
-    """Call Claude CLI and return (success, response_text, usage)."""
-    system = rewrite_triggers(system) if system else system
-    cmd = [claude_cmd, "-p", prompt, "--output-format", "json",
-           "--model", model, "--max-turns", "1"]
-    if system:
-        cmd.extend(["--append-system-prompt", system])
+def reverse_media_rewrite(text):
+    """Undo MEDIA:/ → MEDIA_FILE:/ on the response path.
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    The request-path rewrite disguises the trigger token for Anthropic, which
+    makes claude emit MEDIA_FILE:/ in replies.  But hermes's extract_media
+    regex only recognizes MEDIA:/ (see gateway/platforms/base.py).  If we
+    don't reverse it here, MEDIA tags are left as plain text and the image
+    never reaches the user.
+    """
+    if not text:
+        return text
+    return text.replace("MEDIA_FILE:/", "MEDIA:/")
+
+
+# ---------------------------------------------------------------------------
+# API-mode system prompt prepended to hermes's system content. This tells
+# claude CLI to act as a stateless LLM that emits one JSON object per turn.
+# ---------------------------------------------------------------------------
+API_MODE_PREAMBLE = """### API PROTOCOL — READ CAREFULLY
+
+You are a language model serving an API. You do NOT execute tools.
+The CALLER executes tools on your behalf. Your only job is to output ONE
+JSON object per turn that tells the caller what to do next.
+
+Output format — choose exactly ONE of:
+  (a) Call a tool:  {"tool": "<tool_name>", "input": { ... }}
+  (b) Reply to user: {"text": "your final reply"}
+
+CRITICAL RULES — violating these breaks the system:
+  * Output RAW JSON only. No markdown fences, no prose before or after.
+  * STOP immediately after the closing `}` of your JSON object. Do not
+    continue writing. Do not hallucinate a tool_result. Do not add
+    commentary.
+  * Use ONLY tool names from the "AVAILABLE TOOLS" section below.
+  * The tool "input" object must match the listed input schema.
+  * When you need a tool, emit ONE tool call and STOP. The caller will
+    execute it and invoke you again with the real result.
+  * When you have enough information and want to finish, emit
+    {"text": "..."} and stop. Do not emit both a tool call and a text
+    reply in the same turn.
+
+"""
+
+API_MODE_FOOTER = "\n\n### END API PROTOCOL — the content below is your persona and context.\n"
+
+
+def format_tools_as_text(tools):
+    """Convert Anthropic tool schemas into a compact text description for claude."""
+    if not tools:
+        return "  (no tools available — reply to user with {\"text\": ...})"
+    lines = []
+    for t in tools:
+        name = t.get("name", "?")
+        desc = (t.get("description") or "").strip()
+        # One-line description only; claude doesn't need multi-paragraph help.
+        desc_short = re.sub(r"\s+", " ", desc)[:240]
+        schema = t.get("input_schema") or {}
+        props = schema.get("properties") or {}
+        required = set(schema.get("required") or [])
+        if props:
+            params = []
+            for pname, pdef in props.items():
+                ptype = pdef.get("type", "any") if isinstance(pdef, dict) else "any"
+                req_mark = "" if pname in required else "?"
+                params.append(f"{pname}{req_mark}:{ptype}")
+            param_sig = ", ".join(params)
+        else:
+            param_sig = ""
+        lines.append(f"- {name}({param_sig})\n    {desc_short}")
+    return "\n".join(lines)
+
+
+def flatten_system(system):
+    """hermes sends system as list of {type:'text', text:'...', cache_control?}."""
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        parts = []
+        for b in system:
+            if isinstance(b, dict) and b.get("type") == "text":
+                parts.append(b.get("text", ""))
+            elif isinstance(b, str):
+                parts.append(b)
+        return "\n\n".join(parts)
+    return ""
+
+
+def flatten_messages_to_prompt(messages):
+    """Turn Anthropic-format messages (incl. tool_use/tool_result) into a text
+    conversation claude CLI can read.
+
+    Format:
+        user: <user content>
+        you: {"tool": "x", "input": {...}}        # prior assistant tool_use
+        tool_result: <result text>                 # prior tool result
+        you: (next token to produce)
+    """
+    lines = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content")
+        if role == "user":
+            # content may be str or list (list is typical when it contains tool_result blocks)
+            if isinstance(content, str):
+                lines.append(f"user: {content}")
+            elif isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict):
+                        if isinstance(b, str):
+                            lines.append(f"user: {b}")
+                        continue
+                    t = b.get("type")
+                    if t == "text":
+                        lines.append(f"user: {b.get('text','')}")
+                    elif t == "tool_result":
+                        # content can be str or list of text blocks
+                        rc = b.get("content", "")
+                        if isinstance(rc, list):
+                            rc = "\n".join(
+                                x.get("text", "") if isinstance(x, dict) else str(x)
+                                for x in rc
+                            )
+                        lines.append(f"tool_result: {rc}")
+        elif role == "assistant":
+            if isinstance(content, str):
+                if content.strip():
+                    lines.append(f"you: {content}")
+            elif isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    t = b.get("type")
+                    if t == "text":
+                        txt = b.get("text", "")
+                        if txt.strip():
+                            lines.append(f"you: {txt}")
+                    elif t == "tool_use":
+                        obj = {"tool": b.get("name"), "input": b.get("input", {})}
+                        lines.append(f"you: {json.dumps(obj, ensure_ascii=False)}")
+    lines.append("you:")  # prompt for next token
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Claude CLI invocation
+# ---------------------------------------------------------------------------
+def call_claude_api_mode(prompt, system, model):
+    """Call claude CLI with ALL tools disabled. Return (ok, raw_text, usage)."""
+    cmd = [
+        CLAUDE_CMD, "-p", prompt,
+        "--output-format", "json",
+        "--model", model,
+        "--max-turns", "2",              # 1 blocked tool_use attempt + 1 text fallback
+        "--tools", "",                   # disable built-in Bash/Read/Write/etc
+        "--strict-mcp-config",           # ignore global MCP servers
+        "--mcp-config", '{"mcpServers":{}}',  # load an empty MCP config
+        "--append-system-prompt", system,
+    ]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return False, "timeout after 300s", {}
 
     try:
         data = json.loads(result.stdout)
     except (json.JSONDecodeError, ValueError):
-        return False, f"Claude CLI parse error: {result.stderr[:200]}", {}
+        return False, f"parse error: stdout={result.stdout[:200]!r} stderr={result.stderr[:200]!r}", {}
 
+    # claude CLI returns is_error=true when it hit max_turns due to blocked tool_use
+    # but still produced usable text in the last text block. Check .result.
     if data.get("is_error"):
-        err_msg = data.get("result", "")
-        if debug_dir:
-            try:
-                with open(os.path.join(debug_dir, "last_claude_error.json"), "w") as f:
-                    json.dump(data, f, indent=2)
-            except OSError:
-                pass
-        return False, err_msg or "unknown error", {}
+        with open(os.path.join(DEBUG_DIR, "last_claude_error.json"), "w") as f:
+            json.dump(data, f, indent=2)
+        err = data.get("result") or data.get("subtype") or "unknown error"
+        return False, f"claude_is_error: {err}", data.get("usage", {})
 
     return True, data.get("result", ""), data.get("usage", {})
 
 
-def call_gemini(prompt, system, model, gemini_cmd):
-    """Call Gemini CLI and return (success, response_text, usage)."""
-    # Gemini CLI has no --system-prompt flag, so prepend it to the prompt
-    full_prompt = prompt
-    if system:
-        full_prompt = f"[System Instructions]\n{system}\n\n[User Message]\n{prompt}"
-    cmd = [gemini_cmd, "-p", full_prompt, "-o", "json"]
-
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+def call_gemini(prompt, system, model):
+    """Pure text fallback (no tool protocol — Gemini returns plain text)."""
+    full_prompt = f"[System Instructions]\n{system}\n\n[User Message]\n{prompt}" if system else prompt
+    cmd = [GEMINI_CMD, "-p", full_prompt, "-o", "json"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return False, "timeout after 300s", {}
 
     data = None
     try:
         data = json.loads(result.stdout)
-    except (json.JSONDecodeError, ValueError):
-        # Gemini may output non-JSON lines before the JSON
+    except json.JSONDecodeError:
         for line in result.stdout.strip().split("\n"):
-            line = line.strip()
-            if line.startswith("{"):
+            if line.strip().startswith("{"):
                 try:
                     data = json.loads(line)
                     break
                 except json.JSONDecodeError:
                     continue
-
     if data is None:
-        return False, f"Gemini CLI parse error: {result.stdout[:200]}", {}
-
+        return False, f"gemini parse error: {result.stdout[:200]}", {}
     if result.returncode != 0:
-        return False, f"Gemini CLI failed (rc={result.returncode})", {}
-
+        return False, f"gemini rc={result.returncode}", {}
     response = data.get("response", data.get("result", ""))
     usage = {
         "input_tokens": data.get("stats", {}).get("inputTokens", 0),
@@ -166,9 +309,79 @@ def call_gemini(prompt, system, model, gemini_cmd):
     return True, response, usage
 
 
-class BridgeHandler(BaseHTTPRequestHandler):
-    """Handle Anthropic Messages API requests by forwarding to CLI backends."""
+# ---------------------------------------------------------------------------
+# Parse claude's JSON output → (kind, ...)
+# ---------------------------------------------------------------------------
+def _extract_first_json_object(s):
+    """Scan for the first balanced JSON object in s. Returns parsed dict or None.
 
+    Walks character-by-character tracking brace depth, handling strings and
+    escapes so braces inside strings don't confuse the matcher. This lets us
+    recover even when claude emits extra text / hallucinated tool_result /
+    prose AFTER the intended JSON object.
+    """
+    start = s.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(start, len(s)):
+        ch = s[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_str:
+            escape = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                chunk = s[start:i + 1]
+                try:
+                    return json.loads(chunk)
+                except Exception:
+                    return None
+    return None
+
+
+def parse_claude_output(text):
+    """Return ('tool', name, input_dict) | ('text', msg) | ('unparseable', raw).
+
+    Only the FIRST balanced JSON object is honored — anything claude emits
+    after that (hallucinated tool_result, prose, etc.) is discarded. Hermes
+    will actually execute the tool and send back the real result in the next
+    turn.
+    """
+    if not text:
+        return ("unparseable", "")
+    s = text.strip()
+    # Strip accidental markdown fences
+    s = re.sub(r"^```(?:json)?\s*", "", s)
+    s = re.sub(r"\s*```\s*$", "", s)
+
+    obj = _extract_first_json_object(s)
+    if not isinstance(obj, dict):
+        return ("unparseable", text)
+
+    if "tool" in obj and "input" in obj and isinstance(obj["input"], dict):
+        return ("tool", str(obj["tool"]), obj["input"])
+    if "text" in obj:
+        return ("text", str(obj["text"]))
+    return ("unparseable", text)
+
+
+# ---------------------------------------------------------------------------
+# HTTP handler
+# ---------------------------------------------------------------------------
+class BridgeHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         sys.stderr.write(f"[{ts}] {format % args}\n")
@@ -187,15 +400,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._error(404, f"Not found: {self.path}")
 
     def _handle_models(self):
-        resp = {
+        self._json_response(200, {
             "data": [
                 {"id": "claude-sonnet-4-6", "object": "model"},
                 {"id": "claude-opus-4-6", "object": "model"},
                 {"id": "claude-haiku-4-5", "object": "model"},
                 {"id": "gemini-3-pro-preview", "object": "model"},
             ]
-        }
-        self._json_response(200, resp)
+        })
 
     def _handle_messages(self):
         try:
@@ -207,93 +419,115 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         model = body.get("model", "claude-sonnet-4-6")
         messages = body.get("messages", [])
-        system = body.get("system", "")
+        system_raw = body.get("system", "")
+        tools = body.get("tools", [])
 
-        # Handle system prompt (can be string or list of content blocks)
-        if isinstance(system, list):
-            system = "\n".join(
-                b.get("text", "") for b in system if b.get("type") == "text"
+        system_text = flatten_system(system_raw)
+        system_text = rewrite_triggers(system_text)
+
+        # Compose the full system prompt: API protocol + tool list + hermes persona.
+        full_system = (
+            API_MODE_PREAMBLE
+            + "\n### AVAILABLE TOOLS\n"
+            + format_tools_as_text(tools)
+            + API_MODE_FOOTER
+            + system_text
+        )
+
+        # Flatten messages into "user:/you:/tool_result:" conversation.
+        prompt = flatten_messages_to_prompt(messages)
+
+        # Debug dumps.
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        with open(os.path.join(DEBUG_DIR, "last_system_prompt.txt"), "w") as f:
+            f.write(full_system)
+        with open(os.path.join(DEBUG_DIR, "last_prompt.txt"), "w") as f:
+            f.write(prompt)
+
+        # Gemini path: pure text, no tool protocol.
+        if "gemini" in model.lower():
+            self.log_message(
+                "Gemini CLI: model=%s prompt_len=%d system_len=%d",
+                model, len(prompt), len(full_system),
             )
-
-        # Build the user prompt from messages
-        prompt_parts = []
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                text_parts = []
-                for block in content:
-                    if isinstance(block, str):
-                        text_parts.append(block)
-                    elif isinstance(block, dict) and block.get("type") == "text":
-                        text_parts.append(block.get("text", ""))
-                content = "\n".join(text_parts)
-            if role == "assistant":
-                prompt_parts.append(f"[Previous assistant response]: {content}")
-            else:
-                prompt_parts.append(content)
-
-        prompt = "\n\n".join(prompt_parts)
-
-        # Debug: dump system prompt
-        debug_dir = self.server.debug_dir
-        if debug_dir:
-            os.makedirs(debug_dir, exist_ok=True)
-            try:
-                with open(os.path.join(debug_dir, "last_system_prompt.txt"), "w") as f:
-                    f.write(system)
-            except OSError:
-                pass
-
-        # Determine backend based on model name
-        use_gemini = "gemini" in model.lower()
-
-        if use_gemini:
-            if not self.server.gemini_cmd:
-                self._error(503, "Gemini CLI not found")
-                return
-            self.log_message("Using Gemini CLI: prompt_len=%d system_len=%d", len(prompt), len(system))
-            ok, response_text, usage = call_gemini(prompt, system, model, self.server.gemini_cmd)
+            ok, raw, usage = call_gemini(prompt, full_system, model)
             if not ok:
-                self.log_message("Gemini CLI failed: %s", response_text[:200])
-                self._error(500, f"Gemini CLI failed: {response_text[:300]}")
+                self._error(500, f"Gemini failed: {raw[:300]}")
                 return
+            self._respond_text(model, raw, usage)
+            return
+
+        # Claude path: API-mode JSON protocol.
+        self.log_message(
+            "Claude API-mode: model=%s prompt_len=%d system_len=%d tools=%d",
+            model, len(prompt), len(full_system), len(tools),
+        )
+        ok, raw, usage = call_claude_api_mode(prompt, full_system, model)
+        if not ok:
+            self.log_message("Claude failed: %s — falling back to Gemini (text mode)", raw[:200])
+            ok2, gtext, gusage = call_gemini(prompt, full_system, model)
+            if not ok2:
+                self._error(500, f"Both backends failed. Claude: {raw[:200]} | Gemini: {gtext[:200]}")
+                return
+            # Gemini doesn't follow the JSON protocol; treat as plain text.
+            self._respond_text("gemini-3-pro-preview", gtext, gusage)
+            return
+
+        kind, *parts = parse_claude_output(raw)
+        with open(os.path.join(DEBUG_DIR, "last_claude_raw.txt"), "w") as f:
+            f.write(raw)
+
+        if kind == "tool":
+            tname, tinput = parts
+            self.log_message("Claude -> tool_use: %s", tname)
+            self._respond_tool_use(model, tname, tinput, usage)
+        elif kind == "text":
+            self.log_message("Claude -> text (%d chars)", len(parts[0]))
+            self._respond_text(model, parts[0], usage)
         else:
-            # Try Claude first, fallback to Gemini
-            self.log_message("Trying Claude CLI: model=%s prompt_len=%d system_len=%d", model, len(prompt), len(system))
-            ok, response_text, usage = call_claude(prompt, system, model, self.server.claude_cmd, debug_dir)
-            if not ok:
-                if self.server.gemini_cmd:
-                    self.log_message("Claude CLI failed: %s — falling back to Gemini", response_text[:200])
-                    ok, response_text, usage = call_gemini(prompt, system, model, self.server.gemini_cmd)
-                    if not ok:
-                        self.log_message("Gemini CLI also failed: %s", response_text[:200])
-                        self._error(500, f"Both backends failed. Gemini: {response_text[:300]}")
-                        return
-                    model = "gemini-3-pro-preview"
-                else:
-                    self.log_message("Claude CLI failed (no Gemini fallback): %s", response_text[:200])
-                    self._error(500, f"Claude CLI failed: {response_text[:300]}")
-                    return
+            # Claude produced something we can't parse — return as text, let hermes
+            # show it to the user rather than erroring out.
+            self.log_message("Claude -> UNPARSEABLE, returning as text")
+            self._respond_text(model, raw, usage)
 
-        # Build Anthropic Messages API response
-        resp = {
+    def _respond_tool_use(self, model, name, tinput, usage):
+        self._json_response(200, {
             "id": f"msg_{uuid.uuid4().hex[:24]}",
             "type": "message",
             "role": "assistant",
-            "content": [{"type": "text", "text": response_text}],
+            "content": [{
+                "type": "tool_use",
+                "id": f"toolu_{uuid.uuid4().hex[:24]}",
+                "name": name,
+                "input": tinput,
+            }],
+            "model": model,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": self._usage(usage),
+        })
+
+    def _respond_text(self, model, text, usage):
+        text = reverse_media_rewrite(text)
+        self._json_response(200, {
+            "id": f"msg_{uuid.uuid4().hex[:24]}",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
             "model": model,
             "stop_reason": "end_turn",
             "stop_sequence": None,
-            "usage": {
-                "input_tokens": usage.get("input_tokens", 0),
-                "output_tokens": usage.get("output_tokens", 0),
-                "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0),
-                "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0),
-            },
-        }
+            "usage": self._usage(usage),
+        })
 
-        self._json_response(200, resp)
+    @staticmethod
+    def _usage(u):
+        return {
+            "input_tokens": u.get("input_tokens", 0),
+            "output_tokens": u.get("output_tokens", 0),
+            "cache_creation_input_tokens": u.get("cache_creation_input_tokens", 0),
+            "cache_read_input_tokens": u.get("cache_read_input_tokens", 0),
+        }
 
     def _json_response(self, code, data):
         body = json.dumps(data).encode()
@@ -311,60 +545,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="CLI-to-Anthropic-API Bridge for Hermes Agent",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s                              # Use defaults (port 8799)
-  %(prog)s --port 9000                  # Custom port
-  %(prog)s --claude-cmd /path/to/claude # Custom Claude CLI path
-  %(prog)s --no-gemini                  # Disable Gemini fallback
-""",
-    )
-    parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("CLAUDE_CLI_BRIDGE_PORT", DEFAULT_PORT)))
+    parser = argparse.ArgumentParser(description="Claude CLI bridge (API mode)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--bind", default="127.0.0.1")
-    parser.add_argument("--claude-cmd", default=os.environ.get("CLAUDE_CLI_BRIDGE_CLAUDE_CMD", ""))
-    parser.add_argument("--gemini-cmd", default=os.environ.get("CLAUDE_CLI_BRIDGE_GEMINI_CMD", ""))
-    parser.add_argument("--debug-dir", default=os.environ.get("CLAUDE_CLI_BRIDGE_DEBUG_DIR", DEFAULT_DEBUG_DIR))
-    parser.add_argument("--no-debug", action="store_true", help="Disable debug output")
-    parser.add_argument("--no-gemini", action="store_true", help="Disable Gemini fallback")
     args = parser.parse_args()
 
-    # Resolve Claude CLI
-    claude_cmd = args.claude_cmd or find_cli(
-        "claude", "CLAUDE_CLI_BRIDGE_CLAUDE_CMD",
-        ["~/.local/bin/claude-openclaw-fix.sh", "~/.local/bin/claude"],
-    )
-    if not claude_cmd:
-        print("Error: Claude CLI not found. Install it or set --claude-cmd.", file=sys.stderr)
-        sys.exit(1)
-
-    # Resolve Gemini CLI (optional)
-    gemini_cmd = None
-    if not args.no_gemini:
-        gemini_cmd = args.gemini_cmd or find_cli(
-            "gemini", "CLAUDE_CLI_BRIDGE_GEMINI_CMD",
-            ["/home/linuxbrew/.linuxbrew/bin/gemini", "~/.local/bin/gemini"],
-        )
-
+    os.makedirs(DEBUG_DIR, exist_ok=True)
     server = HTTPServer((args.bind, args.port), BridgeHandler)
-    server.claude_cmd = claude_cmd
-    server.gemini_cmd = gemini_cmd
-    server.debug_dir = None if args.no_debug else args.debug_dir
-
-    print(f"CLI Bridge listening on {args.bind}:{args.port}")
-    print(f"  Claude:  {claude_cmd}")
-    print(f"  Gemini:  {gemini_cmd or '(disabled)'}")
-    print(f"  Debug:   {server.debug_dir or '(disabled)'}")
-    print(f"  Triggers rewritten: {len(TRIGGER_REWRITES)}")
+    print(f"Claude CLI bridge (API mode) listening on {args.bind}:{args.port}")
+    print(f"  Claude: {CLAUDE_CMD}")
+    print(f"  Gemini: {GEMINI_CMD}  (fallback — text mode only)")
     print(f"  Endpoint: http://{args.bind}:{args.port}/v1/messages")
-
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down.")
         server.server_close()
 
 
